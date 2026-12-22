@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/server/session";
 
 import { authorizePlots } from "@/lib/server/billing";
+import { enterpriseCovers } from "@/lib/server/enterprise/plans";
 import { plotsFromGeoJSON } from "@/lib/server/billingGeometry";
 import { findById } from "@/lib/server/userStore";
 import { sameOrigin } from "@/lib/server/http";
@@ -54,8 +55,15 @@ export async function POST(
   if (type !== "validate-geometry") {
     try {
       const plots = plotsFromGeoJSON(body.geojson);
-      const decision = await authorizePlots(session.uid, plots, true, user.freeUsedHa || 0);
-      if (decision === "payment") return NextResponse.json({ error: "Payment or additional quota required." }, { status: 402 });
+      // The Enterprise plan comes first; without one (or past its quota) the regular plans decide.
+      const enterprise = await enterpriseCovers(session.uid, plots, true).catch((e) => {
+        console.error("[analysis] enterprise quota check failed:", (e as Error).message);
+        return false;
+      });
+      if (!enterprise) {
+        const decision = await authorizePlots(session.uid, plots, true, user.freeUsedHa || 0);
+        if (decision === "payment") return NextResponse.json({ error: "Payment or additional quota required." }, { status: 402 });
+      }
     } catch {
       return NextResponse.json({ error: "Unable to authorize these plots." }, { status: 400 });
     }

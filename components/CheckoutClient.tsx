@@ -7,10 +7,19 @@ import { ui } from "@/components/workspace/ui";
 import { usePlotStore } from "@/lib/plotStore";
 import { pricingTiers, type CurrencyKey } from "@/lib/data";
 import { SELECTION_KEY } from "@/lib/checkoutSelection";
+import { planLine, type BillingOffer, type EnterprisePlanView } from "@/lib/enterpriseShared";
 
 type PlanId = "payg" | "regular" | "pro";
-type MethodId = "duitku" | "card" | "paypal";
-type Quote = { amount: string; currency: "USD" | "IDR"; areaHa: number; count: number; skipped: number; quotaHa: number | null; exceedsQuota: boolean; minimumApplied: boolean };type Subscription = { id: string; plan: string; status: string; provider: "paypal" | "duitku"; active: boolean; expiresAt?: number; remainingHa: number };
+type MethodId = "qris" | "card" | "paypal";
+type Quote = {
+  amount: string; currency: "USD" | "IDR"; areaHa: number; count: number; skipped: number; quotaHa: number | null;
+  exceedsQuota: boolean; minimumApplied: boolean; overLimit: boolean; maxIdr: number;
+};
+type Subscription = {
+  id: string; plan: string; status: string; provider: "paypal" | "duitku" | "qris"; active: boolean; expiresAt?: number; remainingHa: number; paymentUrl?: string;
+};
+/** The smallest rupiah payment (lib/server/billing.ts IDR_MINIMUM). */
+const IDR_MINIMUM = 1000;
 
 /** Display data per plan; prices come from the landing page tiers (lib/data.ts). */
 const PLANS: { id: PlanId; tier: (typeof pricingTiers)[number]; idrPerUnit: number }[] = [
@@ -19,9 +28,9 @@ const PLANS: { id: PlanId; tier: (typeof pricingTiers)[number]; idrPerUnit: numb
   { id: "pro", tier: pricingTiers[2], idrPerUnit: 1782000 },
 ];
 
-/** Rupiah methods run on Duitku's hosted page, where the customer picks QRIS, a virtual account or an e-wallet. */
+/** Rupiah is paid with a QRIS code, which any Indonesian banking or e-wallet app can scan. */
 const METHODS: { id: MethodId; name: string; desc: string }[] = [
-  { id: "duitku", name: "QRIS, bank transfer or e-wallet", desc: "Virtual accounts (BCA, Mandiri, BNI, BRI…), QRIS, OVO, DANA, ShopeePay — on Duitku's secure page" },
+  { id: "qris", name: "QRIS", desc: "Scan with any banking or e-wallet app: BCA, Mandiri, BRI, BNI, GoPay, OVO, DANA, ShopeePay…" },
   { id: "card", name: "Credit or debit card", desc: "Visa, Mastercard, JCB — on PayPal's secure card form" },
   { id: "paypal", name: "PayPal", desc: "Pay with your PayPal balance or linked card" },
 ];
@@ -29,10 +38,11 @@ const METHODS: { id: MethodId; name: string; desc: string }[] = [
 const idr = (n: number) => "Rp" + Math.round(n).toLocaleString("id-ID");
 const area = (n: number) => (n >= 1 ? n.toFixed(2) : n.toFixed(4));
 
-function availability(method: (typeof METHODS)[number], cur: CurrencyKey, plan: PlanId, duitku: boolean): { ok: boolean; tag: string } {
-  if (method.id === "duitku") {
-    if (!duitku) return { ok: false, tag: "Coming soon" };
+function availability(method: (typeof METHODS)[number], cur: CurrencyKey, plan: PlanId, qris: boolean, overLimit: boolean): { ok: boolean; tag: string } {
+  if (method.id === "qris") {
+    if (!qris) return { ok: false, tag: "Coming soon" };
     if (cur !== "idr") return { ok: false, tag: "IDR only" };
+    if (overLimit) return { ok: false, tag: "Over the QRIS limit" };
     return { ok: true, tag: plan === "payg" ? "" : "1 month" };
   }
   if (cur === "idr") return { ok: false, tag: "USD only" };
@@ -68,8 +78,11 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [environment, setEnvironment] = useState("");
-  const [duitku, setDuitku] = useState(false);
+  const [qris, setQris] = useState(false);
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
+  const [enterprise, setEnterprise] = useState<EnterprisePlanView | null>(null);
+  const [offers, setOffers] = useState<BillingOffer[]>([]);
+  const [qrisMax, setQrisMax] = useState(10_000_000);
   const [cancelled, setCancelled] = useState(false);
   // Only the plots checked on Plots when there is a selection; otherwise every valid plot.
   const only = chosenIds ? new Set(chosenIds) : null;
@@ -77,7 +90,8 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
   const currency = cur === "idr" ? "IDR" : "USD";
 
   const plan = PLANS.find((p) => p.id === planId)!;
-  const methods = METHODS.map((m) => ({ ...m, ...availability(m, cur, planId, duitku) }));
+  const overLimit = cur === "idr" && !!quote?.overLimit;
+  const methods = METHODS.map((m) => ({ ...m, ...availability(m, cur, planId, qris, overLimit) }));
   // Keep the chosen method valid when the plan or currency changes.
   const method = methods.find((m) => m.id === methodId && m.ok) ?? methods.find((m) => m.ok) ?? null;
 
@@ -86,8 +100,11 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
     setEnvironment(data.environment);
-    setDuitku(!!data.methods?.duitku);
+    setQris(!!data.methods?.qris);
     setSubscriptions(data.subscriptions);
+    setEnterprise(data.enterprise ?? null);
+    setOffers(data.offers ?? []);
+    if (data.qrisMax) setQrisMax(data.qrisMax);
   };
   useEffect(() => {
     void loadWorkspace();
@@ -137,9 +154,8 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
         sessionStorage.setItem(key, id);
         return id;
       };
-      let data = await create(sessionStorage.getItem(key) ?? fresh());
-      // The earlier Duitku invoice for this order was cancelled or expired: start a new one.
-      if (data.expired) data = await create(fresh());
+      // QRIS: the same order shows its code again (a new one when it expired).
+      const data = await create(sessionStorage.getItem(key) ?? fresh());
       if (data.paid) {
         sessionStorage.removeItem(key);
         window.location.assign("/dashboard");
@@ -164,6 +180,25 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
       setBusy(false);
     }
   };
+  /** An Enterprise offer: one QRIS payment per offer, continued when started before. */
+  const payOffer = async (offer: BillingOffer) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const key = `locanix.checkout.enterprise.${offer.id}`;
+      let requestId = sessionStorage.getItem(key);
+      if (!requestId) {
+        requestId = crypto.randomUUID();
+        sessionStorage.setItem(key, requestId);
+      }
+      const data = await paymentRequest({ action: "enterprise", offerId: offer.id, requestId });
+      window.location.assign(data.paid ? "/dashboard/enterprise" : data.approvalUrl);
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
   const resume = async (id: string) => {
     setBusy(true);
     setError("");
@@ -176,7 +211,7 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
     }
   };
 
-  // The server quotes both currencies; the rupiah total is what Duitku charges.
+  // The server quotes both currencies; the rupiah total is what the QRIS code charges.
   const total = !quote || quote.currency !== currency ? "—" : quote.currency === "IDR" ? idr(Number(quote.amount)) : `$${quote.amount}`;
   const unitPrice = plan.tier[cur].amount;
   const line =
@@ -193,15 +228,17 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
     ? "Please wait…"
     : !method
       ? cur === "idr"
-        ? "IDR payments coming soon"
+        ? overLimit
+          ? "Over the QRIS limit"
+          : "IDR payments coming soon"
         : "Choose a payment method"
       : method.id === "paypal"
         ? "Continue to PayPal"
-        : method.id === "duitku"
-          ? "Continue to Duitku"
+        : method.id === "qris"
+          ? "Show QRIS code"
           : `Pay ${total} with card`;
   const subscriptionStatus = (s: Subscription) =>
-    s.provider !== "duitku"
+    s.provider === "paypal"
       ? s.status.toLowerCase().replaceAll("_", " ")
       : s.status === "SUCCESS"
         ? s.active
@@ -252,13 +289,61 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
 
         {environment === "sandbox" && (
           <p className="m-0 rounded-xl border border-amber-200 bg-amber-50 px-5 py-3 text-[14px] text-amber-900">
-            Sandbox testing — use a PayPal Sandbox account{duitku ? ", or Duitku's sandbox test payments for rupiah" : ""}. No real money is charged.
+            Sandbox testing — use a PayPal Sandbox account{qris ? ", or the QRIS test page for rupiah" : ""}. No real money is charged.
           </p>
         )}
         {cancelled && (
           <p role="status" className="m-0 rounded-xl border border-line bg-white px-5 py-3 text-[14px] text-ink-soft">
             You returned without completing checkout. You can try again below.
           </p>
+        )}
+
+        {(!!offers.length || enterprise) && (
+          <section id="enterprise" aria-label="Enterprise" className={`${ui.card} flex flex-col gap-4 p-6`}>
+            <div className="flex flex-wrap items-baseline justify-between gap-3">
+              <h2 className={sectionH2}>Enterprise</h2>
+              {enterprise && (
+                <Link href="/dashboard/enterprise" className="text-[14px] font-semibold text-ink underline">
+                  Open Enterprise →
+                </Link>
+              )}
+            </div>
+            {enterprise && (
+              <p className={note}>
+                Your Enterprise plan is active: {planLine(enterprise)}.{offers.length ? " Paying an offer below adds its hectares and months to this plan." : ""}
+              </p>
+            )}
+            {offers.map((o) => {
+              const months = `${o.months} month${o.months === 1 ? "" : "s"}`;
+              const hectares = o.quotaHa === null ? "no hectare limit" : `${o.quotaHa.toLocaleString("en-US", { maximumFractionDigits: 2 })} ha`;
+              return (
+                <div key={o.id} className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-canvas p-4">
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="font-display text-[24px] font-semibold tracking-[-0.02em]">{idr(o.priceIdr)}</span>
+                    <span className="text-[14px] text-ink-soft">
+                      Enterprise plan · {hectares} · {months}
+                    </span>
+                    {o.note && <span className="text-[13px] text-muted">{o.note}</span>}
+                  </div>
+                  {o.received ? (
+                    <span role="status" className="text-[14px] font-semibold text-clear-ink">
+                      Payment received. Updating your plan…
+                    </span>
+                  ) : o.priceIdr > qrisMax ? (
+                    <span className="max-w-[260px] text-[13px] text-muted">Above the QRIS limit of {idr(qrisMax)}: please contact us to pay by bank transfer.</span>
+                  ) : o.pendingUrl ? (
+                    <a href={o.pendingUrl} className={`${ui.btnDark} min-h-11 no-underline`}>
+                      Continue payment
+                    </a>
+                  ) : (
+                    <button type="button" disabled={busy || !qris} onClick={() => payOffer(o)} className={`${ui.btnDark} min-h-11`}>
+                      {qris ? `Pay ${idr(o.priceIdr)} with QRIS` : "QRIS coming soon"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </section>
         )}
 
         <div className="flex flex-wrap items-start gap-5">
@@ -338,14 +423,18 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
                 })}
               </div>
               <div className="border-t border-line-soft pt-4.5">
-                {!method && cur === "idr" && (
+                {!method && cur === "idr" && !overLimit && (
+                  <p className={note}>QRIS payments are coming soon. Switch to USD to pay by card or PayPal now.</p>
+                )}
+                {!method && overLimit && (
                   <p className={note}>
-                    QRIS, bank transfer and e-wallets are coming soon. Switch to USD to pay by card or PayPal now.
+                    One QRIS payment can be at most {idr(quote?.maxIdr ?? qrisMax)}. Select fewer plots, or switch to USD to pay by card or PayPal.
                   </p>
                 )}
-                {method?.id === "duitku" && (
+                {method?.id === "qris" && (
                   <p className={note}>
-                    You&apos;ll continue to Duitku&apos;s secure page to pay by QRIS, virtual account or e-wallet, then return to Locanix. Charged in rupiah.
+                    We&apos;ll show a QRIS code to scan with your banking or e-wallet app. It can be paid for 30 minutes, and your access starts as soon as the
+                    payment arrives. Charged in rupiah.
                     {planId !== "payg" && " This pays for one month and does not renew automatically."}
                   </p>
                 )}
@@ -375,16 +464,16 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
                     {s.active && (
                       <p className="m-0 mt-1">
                         {s.remainingHa.toFixed(2)} ha remaining. Paid access until {new Date(s.expiresAt!).toLocaleDateString()}.
-                        {s.provider === "duitku" && " Paid in rupiah for one month; it does not renew automatically."}
+                        {s.provider !== "paypal" && " Paid in rupiah for one month; it does not renew automatically."}
                       </p>
                     )}
                     <div className="mt-2 flex flex-wrap gap-4">
-                      {(s.status === "APPROVAL_PENDING" || (s.provider === "duitku" && s.status === "PENDING")) && (
+                      {((s.provider === "paypal" && s.status === "APPROVAL_PENDING") || (s.provider === "qris" && s.status === "PENDING")) && (
                         <button type="button" disabled={busy} onClick={() => resume(s.id)} className="cursor-pointer border-0 bg-transparent p-0 font-semibold text-ink underline">
-                          {s.provider === "duitku" ? "Continue payment" : "Resume checkout"}
+                          {s.provider === "qris" ? "Continue payment" : "Resume checkout"}
                         </button>
                       )}
-                      {s.provider !== "duitku" && !["CANCELLED", "EXPIRED"].includes(s.status) && (
+                      {s.provider === "paypal" && !["CANCELLED", "EXPIRED"].includes(s.status) && (
                         <button type="button" disabled={busy} onClick={() => cancel(s.id)} className="cursor-pointer border-0 bg-transparent p-0 font-semibold text-red-700 underline">
                           Cancel subscription
                         </button>
@@ -424,7 +513,9 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
               </p>
             )}
             {quote?.currency === "IDR" && quote.minimumApplied && cur === "idr" && (
-              <p className="m-0 text-[13px] leading-[1.5] text-muted">Rupiah payments have a minimum of Rp10.000, so this small order is charged Rp10.000.</p>
+              <p className="m-0 text-[13px] leading-[1.5] text-muted">
+                Rupiah payments have a minimum of {idr(IDR_MINIMUM)}, so this small order is charged {idr(IDR_MINIMUM)}.
+              </p>
             )}
             {quote?.exceedsQuota && (
               <p className="m-0 rounded-xl bg-review-bg p-3 text-[13px] leading-[1.5] text-review-ink">
@@ -440,7 +531,7 @@ export default function CheckoutClient({ selectedIds = null }: { selectedIds?: n
               </span>
             </div>
             <p className="-mt-2 mb-0 text-[13px] leading-[1.5] text-muted">
-              {cur === "idr" && !duitku ? "Estimate in rupiah. IDR payment methods are coming soon." : renewNote}
+              {cur === "idr" && !qris ? "Estimate in rupiah. QRIS payments are coming soon." : renewNote}
             </p>
             {error && (
               <p role="alert" className="m-0 rounded-xl bg-red-50 p-3 text-[14px] text-red-700">

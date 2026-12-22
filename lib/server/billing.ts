@@ -1,16 +1,20 @@
 import { billedPlots } from "./billingGeometry";
-import { billingEnvironment, billingTransaction, readBillingState, type BillingState, type Purchase, type Plan, type BilledPlot, type PayMethod } from "./billingStore";
+import { billingEnvironment, billingTransaction, readBillingState, type BillingState, type Purchase, type BilledPlot, type PayMethod, type QrisPayment } from "./billingStore";
 import { BillingError, paypal, paypalConfigured, paypalEnvironment } from "./paypal";
-import { createInvoice, duitkuConfigured, duitkuEnvironment, transactionStatus, verifyCallback } from "./duitku";
-import { findById } from "./userStore";
+import { QRIS_MIN_AMOUNT, checkQrisStatus, createQrisInvoice, qrisConfigured, qrisEnvironment, qrisImage, qrisMaxAmount, qrisMock, rupiah, type QrisInvoice } from "./qris";
+import { enterprisePlanOf } from "./enterprise/plans";
+import { activateOfferPayment, offerForCheckout, openOffersFor } from "./enterprise/offers";
+import { EnterpriseError, errorText } from "./enterprise/store";
+import type { BillingOffer } from "../enterpriseShared";
+import type { QrisView } from "../qrisView";
 import { FREE_QUOTA_HA } from "../quota";
 
 // Regular/Professional must match the PayPal plans (scripts/setup-paypal.mjs).
 export const PRICES = { payg: 4.9, regular: 29, pro: 99 };
-// Rupiah prices (Duitku). Must match the IDR tiers shown in lib/data.ts.
+// Rupiah prices (QRIS). Must match the IDR tiers shown in lib/data.ts.
 export const PRICES_IDR = { payg: 88200, regular: 522000, pro: 1782000 };
-// Duitku rejects payments below Rp10.000.
-export const IDR_MINIMUM = 10000;
+// The smallest QRIS payment every app accepts (OVO starts at Rp1.000).
+export const IDR_MINIMUM = QRIS_MIN_AMOUNT;
 // Ledger records from the retired Hasbi Foundation free programme (Oct 2026):
 // never active, never block a PayPal subscription.
 const RETIRED_PROMO = "PROMO";
@@ -21,7 +25,10 @@ type Order = { id: string; status: string; purchase_units?: { custom_id?: string
 type Subscription = { id: string; status: string; custom_id?: string; plan_id: string; links?: { rel: string; href: string }[]; billing_info?: { next_billing_time?: string } };
 type Sale = { id: string; status: string; time: string; amount_with_breakdown: { gross_amount: Money } };
 
-function isPlan(plan: unknown): plan is Plan { return plan === "payg" || plan === "regular" || plan === "pro"; }
+function isPlan(plan: unknown): plan is "payg" | "regular" | "pro" { return plan === "payg" || plan === "regular" || plan === "pro"; }
+/** Rupiah payments are paid once (QRIS now, Duitku before it): nothing renews or can be cancelled. */
+const paidOnce = (p: Purchase) => p.provider === "qris" || p.provider === "duitku";
+
 /**
  * Plots the account may analyze again without paying: bought per hectare, analyzed
  * on the free allowance, or already counted in an active monthly plan.
@@ -64,26 +71,45 @@ export async function quote(plan: unknown, input: unknown, currency: unknown = "
     minimumApplied = raw < IDR_MINIMUM;
     amount = String(Math.max(IDR_MINIMUM, raw));
   }
-  return { plan, plots, areaHa, amount, currency, count: plots.length, skipped, quotaHa, exceedsQuota: quotaHa !== null && areaHa > quotaHa + 1e-8, minimumApplied };
+  // One QRIS payment is limited (Rp10.000.000): above it, rupiah can't be paid here.
+  const maxIdr = qrisMaxAmount();
+  const overLimit = currency === "IDR" && Number(amount) > maxIdr;
+  return { plan, plots, areaHa, amount, currency, count: plots.length, skipped, quotaHa, exceedsQuota: quotaHa !== null && areaHa > quotaHa + 1e-8, minimumApplied, overLimit, maxIdr };
 }
 
 export function purchaseActive(p: Purchase, now = Date.now()): boolean {
-  if (p.revoked) return false;
-  // A Duitku monthly plan is paid once for one month; it never renews by itself.
-  if (p.provider === "duitku") return p.status === "SUCCESS" && (p.plan === "payg" || (!!p.expiresAt && p.expiresAt > now));
+  // An Enterprise payment extends the plan in PostgreSQL (enterprise/offers.ts); it grants nothing here.
+  if (p.revoked || p.plan === "enterprise") return false;
+  // A rupiah monthly plan is paid once for one month; it never renews by itself.
+  if (paidOnce(p)) return p.status === "SUCCESS" && (p.plan === "payg" || (!!p.expiresAt && p.expiresAt > now));
   if (p.plan === "payg") return p.status === "COMPLETED";
   return ["ACTIVE", "CANCELLED", "EXPIRED"].includes(p.status) && !!p.expiresAt && p.expiresAt > now;
 }
 
 export async function billingSummary(uid: string) {
-  return billingTransaction(state => {
-    const own = Object.values(state.purchases).filter(p => p.uid === uid);
-    return {
-      paid: own.some(p => purchaseActive(p)), environment: billingEnvironment(),
-      methods: { paypal: paypalConfigured(), duitku: duitkuConfigured() },
-      subscriptions: own.filter(p => p.plan !== "payg" && p.providerId && !(p.provider === "duitku" && p.status === "FAILED")).map(p => ({ id: p.id, plan: p.plan, status: p.status, provider: p.provider ?? "paypal", active: purchaseActive(p), expiresAt: p.expiresAt, remainingHa: Math.max(0, QUOTAS[p.plan as "regular" | "pro"] - Object.values(p.used).reduce((s, n) => s + n, 0)) })),
-    };
-  });
+  // An Enterprise plan (granted by an administrator or paid from an offer) counts as paid.
+  const [enterprise, offers] = await Promise.all([enterprisePlanOf(uid), openOffersFor(uid)]);
+  const environment = billingEnvironment();
+  const state = await readBillingState();
+  const own = Object.values(state.purchases).filter(p => p.uid === uid);
+  const now = Date.now();
+  return {
+    paid: own.some(p => purchaseActive(p, now)) || !!enterprise, enterprise, environment,
+    methods: { paypal: paypalConfigured(), qris: qrisConfigured() },
+    qrisMax: qrisMaxAmount(),
+    offers: offers.map((o): BillingOffer => {
+      const mine = own.filter(p => p.plan === "enterprise" && p.offerId === o.id);
+      const waiting = mine.find(p => p.status === "PENDING" && p.qris && now < p.qris.expiresAt);
+      return { ...o, pendingUrl: waiting?.approvalUrl ?? null, received: mine.some(p => p.status === "SUCCESS") };
+    }),
+    subscriptions: own
+      .filter(p => p.plan !== "payg" && p.plan !== "enterprise" && p.providerId && !(paidOnce(p) && ["FAILED", "EXPIRED"].includes(p.status)))
+      .map(p => ({
+        id: p.id, plan: p.plan, status: p.status, provider: p.provider ?? "paypal", active: purchaseActive(p, now), expiresAt: p.expiresAt,
+        remainingHa: Math.max(0, QUOTAS[p.plan as "regular" | "pro"] - Object.values(p.used).reduce((s, n) => s + n, 0)),
+        ...(p.provider === "qris" && p.status === "PENDING" ? { paymentUrl: p.approvalUrl } : {}),
+      })),
+  };
 }
 
 function returnBase() {
@@ -99,22 +125,27 @@ const abandoned = (p: Purchase, now: number) => p.status === "CREATING" && !p.pr
 
 /** Only one monthly plan at a time: one that can still bill, or still grants access. */
 function blocksNewPlan(p: Purchase, now: number) {
-  if (p.plan === "payg" || abandoned(p, now)) return false;
-  // An unpaid Duitku invoice simply lapses, so only a paid month (or one being created) blocks.
-  if (p.provider === "duitku") return purchaseActive(p, now) || (p.status === "CREATING" && !p.providerId);
+  if (p.plan === "payg" || p.plan === "enterprise" || abandoned(p, now)) return false;
+  // A QRIS code that isn't paid simply lapses (and can't be cancelled), so only a paid
+  // month, or one whose first code is being created right now, blocks.
+  if (paidOnce(p)) return purchaseActive(p, now) || (p.status === "CREATING" && !p.providerId);
   return !["CANCELLED", "EXPIRED", RETIRED_PROMO].includes(p.status);
 }
+
+const validId = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9-]{36}$/.test(v);
 
 export async function createCheckout(uid: string, input: { plan?: unknown; plots?: unknown; amount?: unknown; requestId?: unknown; method?: unknown; currency?: unknown }) {
   const q = await quote(input.plan, input.plots, input.currency ?? "USD", uid);
   if (q.amount !== input.amount) throw new BillingError("The quote changed. Please refresh and check the total.", 409);
-  const method: PayMethod = input.method === "duitku" ? "duitku" : input.method === "card" ? "card" : "paypal";
-  if (method === "duitku" && q.currency !== "IDR") throw new BillingError("QRIS, bank transfer and e-wallets are charged in rupiah. Switch to IDR.");
-  if (method !== "duitku" && q.currency !== "USD") throw new BillingError("PayPal and cards are charged in USD. Switch to USD.");
-  if (method === "duitku" && !duitkuConfigured()) throw new BillingError("Rupiah payments are not available yet.", 503);
+  const method: PayMethod = input.method === "qris" ? "qris" : input.method === "card" ? "card" : "paypal";
+  if (method === "qris") {
+    if (q.currency !== "IDR") throw new BillingError("QRIS is paid in rupiah. Switch to IDR.");
+    if (!qrisConfigured()) throw new BillingError("QRIS payments are not available yet.", 503);
+    if (q.overLimit) throw new BillingError(`One QRIS payment can be at most ${rupiah(q.maxIdr)}. Select fewer plots, or pay in USD.`);
+  } else if (q.currency !== "USD") throw new BillingError("PayPal and cards are charged in USD. Switch to USD.");
   // PayPal subscriptions have no guest card form; monthly plans need a PayPal account.
   if (method === "card" && q.plan !== "payg") throw new BillingError("Card payment is available for pay-as-you-go. Monthly plans are paid with a PayPal account.");
-  if (typeof input.requestId !== "string" || !/^[a-f0-9-]{36}$/.test(input.requestId)) throw new BillingError("Invalid checkout request.");
+  if (!validId(input.requestId)) throw new BillingError("Invalid checkout request.");
   const id = input.requestId;
   // Persist the request before calling the provider, allowing retry after a timeout/crash.
   await billingTransaction(state => {
@@ -127,10 +158,10 @@ export async function createCheckout(uid: string, input: { plan?: unknown; plots
     if (q.plan !== "payg" && Object.values(state.purchases).some(p => p.uid === uid && blocksNewPlan(p, now))) throw new BillingError("You already have a subscription or pending checkout. Resume or cancel it first.", 409);
     state.purchases[id] = {
       id, uid, plan: q.plan, amount: q.amount, currency: q.currency, plots: q.plots, createdAt: now, status: "CREATING", used: {}, method,
-      ...(method === "duitku" ? { provider: "duitku" as const, providerEnv: duitkuEnvironment()! } : {}),
+      ...(method === "qris" ? { provider: "qris" as const, providerEnv: qrisEnvironment()! } : {}),
     };
   });
-  if (method === "duitku") return startDuitku(uid, id);
+  if (method === "qris") return startQris(id);
   return billingTransaction(async state => {
     const p = state.purchases[id];
     if (p.approvalUrl) return { id: p.id, approvalUrl: p.approvalUrl };
@@ -213,79 +244,343 @@ function oneMonthAfter(paidAt: Date) {
   return expires;
 }
 
+/** The PayPal return page. Rupiah payments have their own page and are only reported here. */
 export async function confirmCheckout(uid: string, id: string) {
   return billingTransaction(async state => {
     const p = state.purchases[id];
     if (!p || p.uid !== uid) throw new BillingError("Checkout not found.", 404);
-    if (p.provider === "duitku") await refreshDuitku(p);
-    else await refreshPurchase(p, true);
-    const waiting = p.provider === "duitku" && p.status === "PENDING";
-    return { paid: purchaseActive(p), status: p.status, plan: p.plan, provider: p.provider ?? "paypal", ...(waiting ? { paymentUrl: p.approvalUrl } : {}) };
+    if (paidOnce(p)) {
+      const waiting = p.provider === "qris" && p.status === "PENDING";
+      return { paid: p.status === "SUCCESS", status: p.status, plan: p.plan, provider: p.provider, ...(waiting ? { paymentUrl: p.approvalUrl } : {}) };
+    }
+    await refreshPurchase(p, true);
+    return { paid: purchaseActive(p), status: p.status, plan: p.plan, provider: p.provider ?? "paypal" };
   });
 }
 
 // ---------------------------------------------------------------------------
-// Duitku (rupiah): one-time payments. A monthly plan bought here is one month
-// of access that does not renew; the next month is bought again.
+// QRIS (rupiah, lib/server/qris.ts): one-time payments. A monthly plan bought here
+// is one month of access that does not renew; the next month is bought again.
+// Each purchase shows one QRIS code at a time. A code can be paid for 30 minutes;
+// after that the same purchase gets a new code, and the earlier codes are still
+// checked for a while, in case a payment made just before expiry arrives late.
+//
+// QRIS Interactive may block an API key that checks too often, so every check is
+// planned: automatically every minute while a code can be paid (the documented
+// "every 60 seconds, at most 30 times"), once right after it expires, and a few
+// times later; on request ("I have paid") or a webhook at most every 15 seconds.
 
-async function startDuitku(uid: string, id: string) {
-  const user = await findById(uid);
-  if (!user) throw new BillingError("Please sign in.", 401);
-  return billingTransaction(async state => {
-    const p = state.purchases[id];
-    if (p.approvalUrl) {
-      // A retry of the same checkout: reuse the invoice while it can still be paid.
-      await refreshDuitku(p).catch(() => undefined);
-      if (p.status === "SUCCESS") return { id: p.id, paid: true as const };
-      if (p.status === "FAILED") return { id: p.id, expired: true as const };
-      return { id: p.id, approvalUrl: p.approvalUrl };
+type CheckMode = "auto" | "manual" | "hint" | "final";
+const GRACE_MS = 2 * 60_000;
+const LATE_WINDOW_MS = 2 * 3_600_000;
+const LATE_GAP_MS = 20 * 60_000;
+const MAX_CHECKS = 50;
+const MAX_ASKED = 12;
+
+/** Check gaps; the mock may use shorter ones (tests), the real API never does. */
+function checkGaps() {
+  const seconds = (name: string, fallback: number) => {
+    const n = Number(process.env[name]);
+    return qrisMock() && Number.isFinite(n) && n > 0 ? n * 1000 : fallback;
+  };
+  return { auto: seconds("QRIS_TEST_AUTO_CHECK_SEC", 60_000), manual: seconds("QRIS_TEST_MANUAL_CHECK_SEC", 15_000) };
+}
+
+/** The codes of a purchase that should be checked now, in this mode. */
+function dueInvoices(p: Purchase, mode: CheckMode, now: number, invoiceId?: string): QrisPayment[] {
+  if (p.provider !== "qris" || !p.qris) return [];
+  const gaps = checkGaps();
+  return [p.qris, ...(p.qrisOld ?? [])].filter(inv => {
+    if (inv.paidAt || inv.checks >= MAX_CHECKS || now > inv.expiresAt + LATE_WINDOW_MS) return false;
+    const current = inv === p.qris;
+    const last = inv.lastCheckAt ?? 0;
+    switch (mode) {
+      case "final":
+        // Before a code is replaced: one look after it expired.
+        return current && p.status !== "SUCCESS" && now >= inv.expiresAt && last < inv.expiresAt;
+      case "manual":
+        return current && p.status !== "SUCCESS" && (inv.asked ?? 0) < MAX_ASKED && now - last >= gaps.manual;
+      case "hint":
+        return inv.invoiceId === invoiceId && (inv.asked ?? 0) < MAX_ASKED && now - last >= gaps.manual;
+      case "auto":
+        if (now < inv.expiresAt) return now - (inv.lastCheckAt ?? inv.createdAt) >= gaps.auto;
+        if (last < inv.expiresAt) return true;
+        if (now >= inv.expiresAt + GRACE_MS && last < inv.expiresAt + GRACE_MS) return true;
+        return now - last >= LATE_GAP_MS;
     }
-    const base = returnBase();
-    const areaHa = p.plots.reduce((s, plot) => s + plot.areaHa, 0);
-    const label = p.plan === "payg" ? `Locanix analysis ${areaHa.toFixed(4)} ha` : `Locanix ${p.plan === "pro" ? "Professional" : "Regular"} plan, 1 month`;
-    const invoice = await createInvoice({
-      merchantOrderId: p.id, paymentAmount: Number(p.amount), productDetails: label, email: user.email,
-      // Duitku appends ?merchantOrderId=…&resultCode=…&reference=… to the return URL.
-      returnUrl: `${base}/checkout/return/duitku`, callbackUrl: `${base}/api/duitku/callback`,
-    });
-    p.providerId = invoice.reference; p.approvalUrl = invoice.paymentUrl; p.status = "PENDING";
-    return { id: p.id, approvalUrl: invoice.paymentUrl };
   });
 }
 
-/** Applies Duitku's transaction status. Throttled: Duitku blocks clients that poll too often. */
-async function refreshDuitku(p: Purchase, force = false) {
-  if (!p.providerId) throw new BillingError("Checkout has not been created yet.", 409);
-  if (p.status === "SUCCESS") return;
-  if (!force && p.checkedAt && Date.now() - p.checkedAt < 5000) return;
-  const s = await transactionStatus(p.id);
-  p.checkedAt = Date.now();
-  if (s.merchantOrderId !== p.id || (s.reference && s.reference !== p.providerId) || s.amount !== Number(p.amount)) throw new BillingError("Payment details do not match the order.", 409);
-  if (s.statusCode === "00") {
-    p.status = "SUCCESS";
-    p.paidAt = Date.now();
-    p.periodId = p.providerId;
-    if (p.plan !== "payg") { p.used = {}; p.expiresAt = oneMonthAfter(new Date(p.paidAt)).getTime(); }
-  } else p.status = s.statusCode === "02" ? "FAILED" : "PENDING";
+/** QRIS wants the payment day (WIB): the day the code was made, or the next one when it ran past midnight. */
+function checkDays(inv: QrisPayment, now: number): string[] {
+  const first = inv.requestDate.slice(0, 10);
+  const last = new Date(Math.min(now, inv.expiresAt + GRACE_MS) + 7 * 3_600_000).toISOString().slice(0, 10);
+  return last === first ? [first] : [first, last];
 }
 
-/** A callback is a hint: its signature is checked, then the status is read back from Duitku. */
-export async function processDuitkuCallback(fields: Record<string, string>): Promise<"ok" | "missing" | "invalid" | "unknown"> {
-  const check = verifyCallback(fields);
-  if (check !== "ok") return check;
-  return billingTransaction(async state => {
-    const p = state.purchases[fields.merchantOrderId];
-    if (!p || p.provider !== "duitku" || Number(fields.amount) !== Number(p.amount)) return "unknown";
-    await refreshDuitku(p, true);
-    return "ok";
+function markPaid(p: Purchase, inv: QrisPayment, now: number) {
+  p.status = "SUCCESS";
+  p.paidAt = now;
+  p.providerId = inv.invoiceId;
+  p.periodId = inv.invoiceId;
+  if (p.plan === "regular" || p.plan === "pro") { p.used = {}; p.expiresAt = oneMonthAfter(new Date(now)).getTime(); }
+}
+
+/**
+ * Asks QRIS whether the purchase's codes are paid, when a check is due (see above).
+ * The ledger is locked only to plan the check and to record its result, never during
+ * the call itself. Returns false when no check was due.
+ */
+async function checkQris(id: string, mode: CheckMode, invoiceId?: string): Promise<boolean> {
+  const plan = await billingTransaction(state => {
+    const p = state.purchases[id];
+    if (!p || p.provider !== "qris" || !p.qris) return null;
+    const now = Date.now();
+    // Past every check (or out of checks): the code simply lapsed.
+    if (p.status === "PENDING" && (now > p.qris.expiresAt + LATE_WINDOW_MS || (now >= p.qris.expiresAt && p.qris.checks >= MAX_CHECKS))) p.status = "EXPIRED";
+    const due = dueInvoices(p, mode, now, invoiceId);
+    if (!due.length) return null;
+    for (const inv of due) {
+      inv.checks += 1;
+      inv.lastCheckAt = now;
+      if (mode === "manual" || mode === "hint") inv.asked = (inv.asked ?? 0) + 1;
+    }
+    return { amount: Number(p.amount), due: due.map(inv => ({ invoiceId: inv.invoiceId, days: checkDays(inv, now) })) };
   });
+  if (!plan) return false;
+  const paid: { invoiceId: string; method: string }[] = [];
+  for (const d of plan.due) {
+    for (const day of d.days) {
+      const r = await checkQrisStatus(d.invoiceId, plan.amount, day);
+      if (r.paid) { paid.push({ invoiceId: d.invoiceId, method: r.method }); break; }
+    }
+  }
+  const activate = await billingTransaction(state => {
+    const p = state.purchases[id];
+    const now = Date.now();
+    for (const r of paid) {
+      const inv = [p.qris, ...(p.qrisOld ?? [])].find(i => i?.invoiceId === r.invoiceId);
+      if (!inv || inv.paidAt) continue;
+      inv.paidAt = now;
+      inv.paidBy = r.method;
+      if (p.status === "SUCCESS") {
+        // Paid twice (an earlier code paid late, and the new one too). QRIS has no refund API.
+        console.warn(`[qris] purchase ${p.id} was paid again (invoice ${inv.invoiceId}); refund it by hand`);
+        continue;
+      }
+      markPaid(p, inv, now);
+    }
+    const inv = p.qris!;
+    if (p.status === "PENDING" && !inv.paidAt && now >= inv.expiresAt && (inv.lastCheckAt ?? 0) >= inv.expiresAt) p.status = "EXPIRED";
+    return p.status === "SUCCESS" && p.plan === "enterprise" && !p.activatedAt;
+  });
+  if (activate) await activateEnterprise(id).catch(e => console.error(`[qris] Enterprise activation of ${id} failed, will retry:`, errorText(e)));
+  return true;
+}
+
+/** Applies a paid Enterprise offer to the plan (once; retried by the sweeper until it works). */
+async function activateEnterprise(id: string) {
+  const p = (await readBillingState()).purchases[id];
+  if (!p || p.plan !== "enterprise" || p.status !== "SUCCESS" || p.activatedAt || !p.offerId) return;
+  await activateOfferPayment({ offerId: p.offerId, purchaseId: p.id, amountIdr: Number(p.amount) });
+  await billingTransaction(state => { const q = state.purchases[id]; if (q) q.activatedAt = Date.now(); });
+}
+
+const trxNumber = (id: string, n: number) => `LCX${id.replace(/-/g, "").slice(0, 16).toUpperCase()}${n}`;
+const MAX_CODES = 10;
+
+type Started = { id: string; approvalUrl: string } | { id: string; paid: true };
+
+/**
+ * Shows the purchase's QRIS code: the current one while it can be paid, or a new one
+ * once it expired unpaid (after one last check). Creating a code is a call to QRIS
+ * outside the ledger lock; a marker keeps a second request from creating another.
+ */
+async function startQris(id: string): Promise<Started> {
+  await checkQris(id, "final");
+  const before = (await readBillingState()).purchases[id];
+  // A new code for an Enterprise offer only while the offer is open.
+  if (before?.plan === "enterprise" && before.qris && before.status === "EXPIRED") await openOffer(before.uid, before.offerId);
+  const step = await billingTransaction((state): { done: Started } | { create: { trx: string; amount: number } } => {
+    const p = state.purchases[id];
+    const now = Date.now();
+    if (p.status === "SUCCESS") return { done: { id, paid: true } };
+    if (p.qris && now < p.qris.expiresAt) return { done: { id, approvalUrl: p.approvalUrl! } };
+    if (p.qris && p.status !== "EXPIRED") throw new BillingError("Checking the last QRIS code. Please retry in a moment.", 409);
+    if (p.qrisStartedAt && now - p.qrisStartedAt < 30_000) throw new BillingError("The QRIS code is being created. Please retry in a few seconds.", 409);
+    const codes = (p.qrisOld?.length ?? 0) + (p.qris ? 1 : 0);
+    if (codes >= MAX_CODES) throw new BillingError("Too many QRIS codes for this payment. Please start the checkout again.", 409);
+    if (p.qris) {
+      // Renewing: what the code pays for must still be needed.
+      if (p.plan === "payg") {
+        const covered = coveredKeys(state, p.uid);
+        if (p.plots.every(plot => covered.has(plot.key))) throw new BillingError("These plots are already paid for. Run the analysis from Plots.", 409);
+      } else if (p.plan !== "enterprise" && Object.values(state.purchases).some(o => o.id !== p.id && o.uid === p.uid && blocksNewPlan(o, now))) {
+        throw new BillingError("You already have an active monthly plan.", 409);
+      }
+    }
+    p.qrisStartedAt = now;
+    p.qrisAttempts = (p.qrisAttempts ?? 0) + 1;
+    return { create: { trx: trxNumber(p.id, codes + 1), amount: Number(p.amount) } };
+  });
+  if ("done" in step) return step.done;
+  const { trx, amount } = step.create;
+  let invoice: QrisInvoice;
+  try {
+    invoice = await createQrisInvoice(trx, amount);
+  } catch (e) {
+    await billingTransaction(state => { delete state.purchases[id].qrisStartedAt; });
+    throw e;
+  }
+  return billingTransaction((state): Started => {
+    const p = state.purchases[id];
+    delete p.qrisStartedAt;
+    // Paid meanwhile (an earlier code): the new code is never shown.
+    if (p.status === "SUCCESS") return { id, paid: true };
+    if (p.qris) (p.qrisOld ??= []).push(p.qris);
+    p.qris = { ...invoice, trxNumber: trx, createdAt: Date.now(), checks: 0 };
+    p.providerId = invoice.invoiceId;
+    p.status = "PENDING";
+    p.approvalUrl = `/checkout/qris/${p.id}`;
+    return { id, approvalUrl: p.approvalUrl };
+  });
+}
+
+async function openOffer(uid: string, offerId: string | undefined) {
+  try {
+    return await offerForCheckout(uid, offerId ?? "");
+  } catch (e) {
+    if (e instanceof EnterpriseError) throw new BillingError(e.message, e.status);
+    throw e;
+  }
+}
+
+/** Pays an Enterprise offer (priced for this account by an administrator) with QRIS. */
+export async function createEnterpriseCheckout(uid: string, input: { offerId?: unknown; requestId?: unknown }) {
+  if (!validId(input.offerId)) throw new BillingError("Offer not found.", 404);
+  if (!validId(input.requestId)) throw new BillingError("Invalid checkout request.");
+  if (!qrisConfigured()) throw new BillingError("QRIS payments are not available yet.", 503);
+  const offer = await openOffer(uid, input.offerId);
+  if (offer.priceIdr > qrisMaxAmount()) throw new BillingError(`One QRIS payment can be at most ${rupiah(qrisMaxAmount())}. Please contact us to pay this offer by bank transfer.`, 409);
+  const amount = String(offer.priceIdr);
+  const requestId = input.requestId;
+  const id = await billingTransaction(state => {
+    const now = Date.now();
+    const mine = Object.values(state.purchases).filter(p => p.uid === uid && p.plan === "enterprise" && p.offerId === offer.id);
+    if (mine.some(p => p.status === "SUCCESS")) throw new BillingError("This offer is paid. Your Enterprise plan is being updated.", 409);
+    const existing = state.purchases[requestId];
+    if (existing) {
+      if (existing.uid !== uid || existing.plan !== "enterprise" || existing.offerId !== offer.id || existing.amount !== amount) throw new BillingError("Checkout request does not match.", 409);
+      return existing.id;
+    }
+    // One payment per offer: continue the one already started.
+    const started = mine.find(p => p.status === "PENDING" || p.status === "EXPIRED" || (p.status === "CREATING" && !abandoned(p, now)));
+    if (started) return started.id;
+    state.purchases[requestId] = {
+      id: requestId, uid, plan: "enterprise", amount, currency: "IDR", plots: [], createdAt: now, status: "CREATING", used: {},
+      method: "qris", provider: "qris", providerEnv: qrisEnvironment()!, offerId: offer.id, offer: { quotaHa: offer.quotaHa, months: offer.months },
+    };
+    return requestId;
+  });
+  return startQris(id);
+}
+
+function purchaseTitle(p: Purchase): string {
+  if (p.plan === "enterprise") {
+    const quota = p.offer?.quotaHa;
+    const months = p.offer?.months ?? 0;
+    const ha = quota == null ? "no hectare limit" : `${quota.toLocaleString("en-US", { maximumFractionDigits: 2 })} ha`;
+    return `Enterprise plan · ${ha} · ${months} month${months === 1 ? "" : "s"}`;
+  }
+  if (p.plan === "payg") {
+    const ha = p.plots.reduce((s, plot) => s + plot.areaHa, 0);
+    return `Pay-as-you-go analysis · ${p.plots.length} plot${p.plots.length === 1 ? "" : "s"} · ${ha.toFixed(4)} ha`;
+  }
+  return `${p.plan === "pro" ? "Professional" : "Regular"} plan · one month · ${QUOTAS[p.plan as "regular" | "pro"]} ha`;
+}
+
+/**
+ * The QRIS payment page: the code, and whether it is paid. `check` asks QRIS when a
+ * check is due ("auto": the page's polling; "manual": the "I have paid" button).
+ */
+export async function qrisPaymentView(uid: string, id: string, opts: { check?: "auto" | "manual"; image?: boolean } = {}): Promise<QrisView> {
+  const owned = (await readBillingState()).purchases[id];
+  if (!owned || owned.uid !== uid || owned.provider !== "qris") throw new BillingError("Payment not found.", 404);
+  if (opts.check) {
+    try {
+      await checkQris(id, opts.check);
+    } catch (e) {
+      if (opts.check === "manual") throw e;
+      console.error("[qris] status check failed:", e instanceof BillingError ? e.message : errorText(e));
+    }
+  }
+  let p = (await readBillingState()).purchases[id];
+  if (p.status === "SUCCESS" && p.plan === "enterprise" && !p.activatedAt) {
+    await activateEnterprise(id).catch(e => console.error(`[qris] Enterprise activation of ${id} failed, will retry:`, errorText(e)));
+    p = (await readBillingState()).purchases[id];
+  }
+  const inv = p.qris;
+  const now = Date.now();
+  const status: QrisView["status"] =
+    p.status === "SUCCESS" ? "paid" : !inv ? "creating" : p.status === "EXPIRED" || now >= inv.expiresAt ? "expired" : "pending";
+  return {
+    id: p.id,
+    plan: p.plan,
+    title: purchaseTitle(p),
+    status,
+    activated: p.plan !== "enterprise" || !!p.activatedAt,
+    amount: Number(p.amount),
+    invoiceId: inv?.invoiceId ?? null,
+    merchant: inv?.merchant ?? "",
+    nmid: inv?.nmid ?? "",
+    expiresAt: inv?.expiresAt ?? null,
+    serverNow: now,
+    checkAgainAt: inv?.lastCheckAt ? inv.lastCheckAt + checkGaps().manual : now,
+    ...(opts.image && inv && status === "pending" ? { image: await qrisImage(inv.content) } : {}),
+    paidAt: p.paidAt ?? null,
+    next: p.plan === "enterprise" ? "/dashboard/enterprise" : "/dashboard",
+    sandbox: p.providerEnv === "sandbox",
+    testPayUrl: qrisMock() && inv && status === "pending" ? `/api/qris-mock/pay?invid=${encodeURIComponent(inv.invoiceId)}` : null,
+  };
+}
+
+/** A new code for an expired one (same purchase and amount). */
+export async function renewQris(uid: string, id: string): Promise<QrisView> {
+  const p = (await readBillingState()).purchases[id];
+  if (!p || p.uid !== uid || p.provider !== "qris") throw new BillingError("Payment not found.", 404);
+  await startQris(id);
+  return qrisPaymentView(uid, id, { image: true });
+}
+
+/** The QRIS webhook only names an invoice: it is a reason to check, never proof of payment. */
+export async function qrisWebhook(invoiceId: string, status: string): Promise<"checked" | "skipped" | "unknown"> {
+  const state = await readBillingState();
+  const p = Object.values(state.purchases).find(x => x.provider === "qris" && [x.qris, ...(x.qrisOld ?? [])].some(inv => inv?.invoiceId === invoiceId));
+  if (!p) return "unknown";
+  if (!["success", "paid"].includes(status)) return "skipped";
+  return (await checkQris(p.id, "hint", invoiceId)) ? "checked" : "skipped";
+}
+
+/** Run by the sweeper (lib/server/qrisSweeper.ts): due checks, and Enterprise activations to retry. */
+export async function sweepQrisPayments() {
+  const state = await readBillingState();
+  const now = Date.now();
+  for (const p of Object.values(state.purchases)) {
+    if (p.provider !== "qris") continue;
+    try {
+      if (p.plan === "enterprise" && p.status === "SUCCESS" && !p.activatedAt) await activateEnterprise(p.id);
+      if (dueInvoices(p, "auto", now).length) await checkQris(p.id, "auto");
+    } catch (e) {
+      console.error(`[qris] background check of ${p.id} failed:`, e instanceof BillingError ? e.message : errorText(e));
+    }
+  }
 }
 
 export async function cancelSubscription(uid: string, id: string) {
   return billingTransaction(async state => {
     const p = state.purchases[id];
-    if (!p || p.uid !== uid || p.plan === "payg") throw new BillingError("Subscription not found.", 404);
-    if (p.provider === "duitku") throw new BillingError("This month was paid once and does not renew, so there is nothing to cancel.", 409);
+    if (!p || p.uid !== uid || p.plan === "payg" || p.plan === "enterprise") throw new BillingError("Subscription not found.", 404);
+    if (paidOnce(p)) throw new BillingError("This month was paid once and does not renew, so there is nothing to cancel.", 409);
     if (p.providerId && !["CANCELLED", "EXPIRED"].includes(p.status)) {
       // PayPal only cancels ACTIVE/SUSPENDED subscriptions. One never approved (APPROVAL_PENDING)
       // has nothing to cancel at PayPal and simply lapses there, so only close it locally.
@@ -311,7 +606,7 @@ export async function processBillingEvent(event: { id: string; event_type: strin
     const up = r.links?.find(l => l.rel === "up")?.href;
     const captureId = related?.capture_id || (up?.match(/\/v2\/payments\/captures\/([A-Z0-9]+)(?:\?|$)/)?.[1]);
     // PayPal events only ever concern PayPal purchases.
-    const purchase = Object.values(state.purchases).filter(p => p.provider !== "duitku").find(p =>
+    const purchase = Object.values(state.purchases).filter(p => (p.provider ?? "paypal") === "paypal").find(p =>
       (p.providerId && (p.providerId === r.billing_agreement_id || p.providerId === related?.order_id || p.providerId === r.id)) ||
       (p.captureId && (p.captureId === r.id || p.captureId === captureId)) || (p.periodId && (p.periodId === r.id || p.periodId === r.sale_id)) || p.id === r.custom_id);
     if (purchase) {

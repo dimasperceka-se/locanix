@@ -116,6 +116,8 @@ test("plots and analysis results are saved to the account and survive a reload a
   // Plots with results in this tab's cache, as an upload and a run leave them; the
   // workspace then saves them to the account.
   await page.goto("/dashboard");
+  // The empty workspace has loaded: the cache written next is read after the reload, not by this load.
+  await expect(page.getByText("No plots yet")).toBeVisible();
   await page.evaluate((v) => sessionStorage.setItem("locanix.plots", v), JSON.stringify({ plots: PLOTS, eudrDone: true }));
   const saved = page.waitForResponse((r) => r.url().endsWith("/api/workspace") && r.request().method() === "POST");
   await page.reload();

@@ -60,18 +60,18 @@ test("View plans after an over-quota run prices only the plots that were checked
   await expect(total(page, `$${quote.amount} USD`)).toHaveCount(0);
 });
 
-test("IDR pays through Duitku; cards pay as you go through PayPal; monthly plans need a PayPal account", async ({ page, baseURL }) => {
+test("IDR pays with QRIS; cards pay as you go through PayPal; monthly plans need a PayPal account", async ({ page, baseURL }) => {
   await seedPlots(page, [SMALL_PLOT], baseURL!);
   await page.goto("/checkout");
   await expect(total(page, "$0.44 USD")).toBeVisible();
 
-  // Rupiah goes to Duitku (the mock here); PayPal and cards stay in USD.
-  const rupiah = page.getByRole("radio", { name: /^QRIS, bank transfer or e-wallet/ });
+  // Rupiah is paid with QRIS (the mock here); PayPal and cards stay in USD.
+  const rupiah = page.getByRole("radio", { name: /^QRIS/ });
   await expect(rupiah).toContainText("IDR only");
   await page.getByRole("button", { name: "IDR" }).click();
   await expect(rupiah).toHaveAttribute("aria-checked", "true");
   await expect(page.getByRole("radio", { name: /^PayPal/ })).toContainText("USD only");
-  await expect(page.getByRole("button", { name: "Continue to Duitku" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Show QRIS code" })).toBeEnabled();
   await page.getByRole("button", { name: "USD" }).click();
 
   await page.getByRole("radio", { name: /^Regular/ }).click();

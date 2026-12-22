@@ -17,10 +17,10 @@ import {
 } from "lucide-react";
 import {
   featureCollectionFromDrawn,
-  featureCollectionFromText,
   sampleFeatureCollection,
   type FeatureCollection,
 } from "@/lib/geo";
+import type { UploadCheck, UploadNote } from "@/lib/uploadCheck";
 
 // OpenLayers touches the DOM, so load the map only on the client.
 const PlotMap = dynamic(() => import("./PlotMap"), {
@@ -44,6 +44,52 @@ export type AddPlotModalProps = {
 
 const MAX_MB = 10;
 
+const NOTE_LABEL: Record<UploadNote["tone"], string> = { error: "Problem:", repaired: "Repaired:", warning: "Check:" };
+const NOTE_CLASS: Record<UploadNote["tone"], string> = { error: "text-red-700", repaired: "text-emerald-800", warning: "text-amber-800" };
+const NOTES_SHOWN = 6;
+const plural = (n: number, word: string) => `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
+
+/** What the check of the chosen file found (lib/geojson), and what was repaired. */
+function FileCheck({ checking, check }: { checking: boolean; check: UploadCheck | null }) {
+  if (checking || !check) {
+    return (
+      <p role="status" className="mt-3 rounded-xl border border-slate-200 px-4 py-3 text-sm text-slate-500">
+        Checking the file…
+      </p>
+    );
+  }
+  const shown = check.notes.slice(0, NOTES_SHOWN);
+  const more = check.notes.length - shown.length;
+  const headline = check.error
+    ? check.error
+    : [
+        `${plural(check.plots, "plot")} to analyze`,
+        check.repairs ? `${plural(check.repairs, "repair")} made` : "",
+        check.errors ? plural(check.errors, "problem") : "",
+        check.warnings ? plural(check.warnings, "warning") : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+  return (
+    <div role="status" aria-label="File check" className="mt-3 rounded-xl border border-slate-200 px-4 py-3 text-sm">
+      <p className={`font-semibold ${check.error ? "text-red-700" : "text-slate-800"}`}>{headline}</p>
+      {shown.length > 0 && !(check.error && check.notes.length === 1 && check.notes[0].text === check.error) && (
+        <ul className="mt-2 flex flex-col gap-1.5 leading-snug">
+          {shown.map((n, i) => (
+            <li key={i} className={NOTE_CLASS[n.tone]}>
+              <span className="font-semibold">{NOTE_LABEL[n.tone]}</span> {n.text}
+            </li>
+          ))}
+        </ul>
+      )}
+      {more > 0 && <p className="mt-1.5 text-xs text-slate-500">and {plural(more, "more note")}</p>}
+      {!check.error && check.errors > 0 && (
+        <p className="mt-2 text-xs text-slate-500">Correct the problems in the file before you submit these plots to EUIS.</p>
+      )}
+    </div>
+  );
+}
+
 export default function AddPlotModal({
   open,
   onClose,
@@ -56,6 +102,9 @@ export default function AddPlotModal({
   const [drawnCoords, setDrawnCoords] = useState<Coordinate[]>([]);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [check, setCheck] = useState<UploadCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const checkRun = useRef(0);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
@@ -67,6 +116,9 @@ export default function AddPlotModal({
     document.body.style.overflow = "hidden";
     setTab("upload");
     setFile(null);
+    setCheck(null);
+    setChecking(false);
+    checkRun.current += 1;
     setDrawnCoords([]);
     setError(null);
     setIsFullscreen(false);
@@ -103,9 +155,28 @@ export default function AddPlotModal({
     }
     setError(null);
     setFile(f);
+    // Check (and repair) the file right away, so its problems show before the analysis.
+    const run = ++checkRun.current;
+    setCheck(null);
+    setChecking(true);
+    // The checks (lib/geojson) load only when a file is chosen: the dashboard doesn't need them.
+    Promise.all([f.text(), import("@/lib/uploadCheck")])
+      .then(
+        ([text, { checkUpload }]) =>
+          new Promise<UploadCheck>((resolve) => {
+            // Let "Checking the file…" show before the work starts.
+            window.setTimeout(() => resolve(checkUpload(text, f.name)), 30);
+          }),
+      )
+      .catch(() => ({ fc: null, error: "The file could not be read.", plots: 0, errors: 0, repairs: 0, warnings: 0, notes: [] }) as UploadCheck)
+      .then((result) => {
+        if (run !== checkRun.current) return;
+        setCheck(result);
+        setChecking(false);
+      });
   };
 
-  const canRun = tab === "upload" ? !!file : true;
+  const canRun = tab === "upload" ? !!file && !checking && !!check?.fc : true;
 
   const handleAnalyze = async () => {
     if (busy) return;
@@ -113,9 +184,14 @@ export default function AddPlotModal({
     let fc: FeatureCollection | null = null;
     let filename = "plots.geojson";
     try {
-      if (tab === "upload" && file) {
+      if (tab === "upload") {
+        // The repaired plots from the file check; the button waits for it.
+        if (!file || !check?.fc) {
+          setBusy(false);
+          return;
+        }
         filename = file.name;
-        fc = featureCollectionFromText(await file.text(), file.name);
+        fc = check.fc;
       } else if (tab === "draw" && drawnCoords.length >= 3) {
         filename = "drawn_plot.geojson";
         fc = featureCollectionFromDrawn(drawnCoords);
@@ -123,8 +199,8 @@ export default function AddPlotModal({
     } catch {
       fc = null;
     }
-    // No parseable geometry — fall back to a sample so the demo still flows.
-    if (!fc) fc = sampleFeatureCollection(file?.name ?? undefined);
+    // Nothing drawn yet — fall back to a sample so the demo still flows.
+    if (!fc) fc = sampleFeatureCollection();
     setBusy(false);
     onAnalyze(fc, filename);
   };
@@ -236,14 +312,19 @@ export default function AddPlotModal({
                         {(file.size / 1024).toFixed(0)} Kb
                       </span>
                     </span>
-                    <CheckCircle2
-                      className="h-5 w-5 shrink-0 text-accent"
-                      aria-hidden="true"
-                    />
+                    {check?.fc && (
+                      <CheckCircle2
+                        className="h-5 w-5 shrink-0 text-accent"
+                        aria-hidden="true"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => {
                         setFile(null);
+                        setCheck(null);
+                        setChecking(false);
+                        checkRun.current += 1;
                         setError(null);
                         if (inputRef.current) inputRef.current.value = "";
                       }}
@@ -291,6 +372,7 @@ export default function AddPlotModal({
                   className="hidden"
                   onChange={(e) => acceptFile(e.target.files?.[0])}
                 />
+                {file && <FileCheck checking={checking} check={check} />}
                 {error && (
                   <p className="mt-2 text-xs font-medium text-red-500">{error}</p>
                 )}

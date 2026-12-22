@@ -4,6 +4,7 @@ import { findById, type User } from "@/lib/server/userStore";
 import { billingSummary, authorizePlots, freeUsedHa as ledgerFreeUsedHa } from "@/lib/server/billing";
 import { FREE_QUOTA_HA } from "@/lib/quota";
 import { billedPlots } from "@/lib/server/billingGeometry";
+import { enterpriseCovers } from "@/lib/server/enterprise/plans";
 import { sameOrigin } from "@/lib/server/http";
 
 export const runtime = "nodejs";
@@ -45,7 +46,8 @@ export async function POST(req: Request) {
   if (body.action === "authorize") {
     try {
       const plots = billedPlots(body.plots);
-      const decision = await authorizePlots(user.id, plots, false, user.freeUsedHa || 0);
+      const covered = await enterpriseCovers(user.id, plots, false).catch(() => false);
+      const decision = covered ? "paid" : await authorizePlots(user.id, plots, false, user.freeUsedHa || 0);
       return NextResponse.json({ decision, ...await usageOf(user) });
     } catch {
       return NextResponse.json({ error: "Cannot authorize these plots." }, { status: 400 });

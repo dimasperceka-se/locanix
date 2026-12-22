@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "test:e2e": "playwright test",
+    "test:unit": "playwright test -c playwright.unit.config.ts",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:screenshots": "E2E_SCREENSHOT_DIR=screenshot-e2e playwright test"
   },
@@ -18,6 +19,7 @@
     "nodemailer": "^9.0.0",
     "ol": "^10.9.0",
     "pg": "^8.21.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "xlsx": "^0.18.5"
@@ -28,6 +30,7 @@
     "@types/node": "^22.10.0",
     "@types/nodemailer": "^8.0.1",
     "@types/pg": "^8.20.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "tailwindcss": "^4.0.0",

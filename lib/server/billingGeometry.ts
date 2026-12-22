@@ -18,15 +18,21 @@ export function billedPlots(input: unknown): BilledPlot[] {
     if (checks.selfIntersection || checks.duplicateVertices || checks.zeroArea) throw new BillingError("Fix invalid plots before paying.");
     const areaHa = ringAreaHa(ring);
     if (!Number.isFinite(areaHa) || areaHa <= 0 || areaHa > 100000) throw new BillingError("Plot area is out of range.");
-    // Same boundary has the same key irrespective of starting vertex or direction.
-    const strings = ring.map(p => JSON.stringify(p));
-    const start = strings.indexOf([...strings].sort()[0]);
-    const forward = [...strings.slice(start), ...strings.slice(0, start)];
-    const reverse = [forward[0], ...forward.slice(1).reverse()];
-    const canonical = [forward.join(";"), reverse.join(";")].sort()[0];
-    return { key: createHash("sha256").update(canonical).digest("hex"), areaHa };
+    return { key: ringKey(ring), areaHa };
   }).filter((p, i, all) => all.findIndex(other => other.key === p.key) === i);
 }
+
+/** The same boundary gives the same text irrespective of starting vertex or direction. */
+export function canonicalRing(ring: LonLatRing): string {
+  const strings = ring.map(p => JSON.stringify([p[0], p[1]]));
+  const start = strings.indexOf([...strings].sort()[0]);
+  const forward = [...strings.slice(start), ...strings.slice(0, start)];
+  const reverse = [forward[0], ...forward.slice(1).reverse()];
+  return [forward.join(";"), reverse.join(";")].sort()[0];
+}
+
+/** Billing key of one open ring: plots analyzed again under the same plan are not counted twice. */
+export const ringKey = (ring: LonLatRing) => createHash("sha256").update(canonicalRing(ring)).digest("hex");
 
 export function plotsFromGeoJSON(value: unknown): BilledPlot[] {
   const fc = value as { type?: string; features?: { geometry?: { type?: string; coordinates?: unknown[] } }[] };

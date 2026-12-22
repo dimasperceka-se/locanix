@@ -1,7 +1,7 @@
 import { getSession } from "@/lib/server/session";
 import { sameOrigin } from "@/lib/server/http";
 import { findById } from "@/lib/server/userStore";
-import { billingSummary, cancelSubscription, confirmCheckout, createCheckout, quote } from "@/lib/server/billing";
+import { billingSummary, cancelSubscription, confirmCheckout, createCheckout, createEnterpriseCheckout, qrisPaymentView, quote, renewQris } from "@/lib/server/billing";
 import { BillingError } from "@/lib/server/paypal";
 import { billingTransaction } from "@/lib/server/billingStore";
 
@@ -27,11 +27,19 @@ export async function POST(req: Request) {
     if (body.action === "create") return Response.json(await createCheckout(session.uid, body));
     if (body.action === "confirm" && typeof body.id === "string") return Response.json(await confirmCheckout(session.uid, body.id));
     if (body.action === "cancel" && typeof body.id === "string") return Response.json(await cancelSubscription(session.uid, body.id));
+    // An Enterprise offer, paid with QRIS.
+    if (body.action === "enterprise") return Response.json(await createEnterpriseCheckout(session.uid, body));
+    // The QRIS payment page: its code and status ("auto": polling, "manual": "I have paid").
+    if (body.action === "qris" && typeof body.id === "string") {
+      const check = body.check === "manual" || body.check === "auto" ? body.check : undefined;
+      return Response.json(await qrisPaymentView(session.uid, body.id, { check, image: body.image === true }));
+    }
+    if (body.action === "qris-renew" && typeof body.id === "string") return Response.json(await renewQris(session.uid, body.id));
     if (body.action === "resume" && typeof body.id === "string") {
       return Response.json(await billingTransaction(state => {
         const p = state.purchases[body.id];
-        // A PayPal subscription awaiting approval, or a Duitku invoice not paid yet.
-        const pending = p?.provider === "duitku" ? p.status === "PENDING" : p?.status === "APPROVAL_PENDING";
+        // A PayPal subscription awaiting approval, or a QRIS code not paid yet.
+        const pending = p?.provider === "qris" ? p.status === "PENDING" : p?.provider === "duitku" ? false : p?.status === "APPROVAL_PENDING";
         if (!p || p.uid !== session.uid || !p.approvalUrl || !pending) throw new BillingError("Pending checkout not found.", 404);
         return { approvalUrl: p.approvalUrl };
       }));
@@ -41,5 +49,7 @@ export async function POST(req: Request) {
 }
 
 function failure(error: unknown) {
+  // Unexpected errors (e.g. PayPal unreachable): the message only, never a URL or a key.
+  if (!(error instanceof BillingError)) console.error("[billing] unexpected error:", (error as Error)?.message ?? String(error));
   return Response.json({ error: error instanceof BillingError ? error.message : "Payment service unavailable. Please retry." }, { status: error instanceof BillingError ? error.status : 503 });
 }

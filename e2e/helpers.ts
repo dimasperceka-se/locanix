@@ -27,9 +27,10 @@ async function patchUser(email: string, patch: Partial<StoredUser>) {
   await writeFile(USERS_FILE, JSON.stringify(users, null, 2));
 }
 
-export function newAccount(label = "user"): Account {
+/** `domain`: admin.example.test makes an administrator (ADMIN_EMAILS in playwright.config.ts). */
+export function newAccount(label = "user", domain = "example.test"): Account {
   const id = Date.now().toString(36) + randomBytes(3).toString("hex");
-  return { name: `E2E ${label}`, email: `e2e-${label}-${id}@example.test`, password: `pw-${randomBytes(6).toString("hex")}` };
+  return { name: `E2E ${label}`, email: `e2e-${label}-${id}@${domain}`, password: `pw-${randomBytes(6).toString("hex")}` };
 }
 
 /** Open the verification link exactly as the emailed one would. */
@@ -42,8 +43,8 @@ export async function openVerificationLink(request: APIRequestContext, email: st
 }
 
 /** Register + verify through the API, then sign the page's browser context in. */
-export async function signedInAccount(page: Page, label = "user"): Promise<Account> {
-  const account = newAccount(label);
+export async function signedInAccount(page: Page, label = "user", domain?: string): Promise<Account> {
+  const account = newAccount(label, domain);
   const register = await page.request.post("/api/auth/register", { data: { ...account, confirm: account.password } });
   expect(register.ok()).toBeTruthy();
   await openVerificationLink(page.request, account.email);
@@ -87,4 +88,10 @@ export async function seedPlots(page: Page, rings: Ring[], origin: string) {
   await page.addInitScript(({ value, origin }) => {
     if (location.origin === origin) sessionStorage.setItem("locanix.plots", value);
   }, { value: JSON.stringify({ plots, eudrDone: false }), origin });
+}
+
+/** Agree to the data-use statement through the API, as the consent dialog would. */
+export async function acceptConsent(page: Page) {
+  const { version } = await (await page.request.get("/api/consent")).json();
+  expect((await page.request.post("/api/consent", { data: { version } })).ok()).toBeTruthy();
 }

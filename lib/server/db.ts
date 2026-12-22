@@ -11,14 +11,17 @@ declare global {
   var _locanixPgPool: Pool | undefined;
 }
 
-function getPool(): Pool {
+export function getPool(): Pool {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not set");
   }
   if (!global._locanixPgPool) {
     global._locanixPgPool = new Pool({
       connectionString: process.env.DATABASE_URL,
-      max: 5,
+      // Room for the enterprise worker (parsing + analysis slots) next to page requests.
+      max: 10,
+      // Fail fast when the database is down instead of holding requests open.
+      connectionTimeoutMillis: 5000,
     });
   }
   return global._locanixPgPool;
