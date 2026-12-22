@@ -44,12 +44,30 @@ export default defineConfig({
       EUIS_STATUS_FIRST_CHECK_SEC: "0",
       EUIS_STATUS_INTERVAL_SEC: "0",
       EUIS_RESOLVE_INTERVAL_SEC: "0",
-      // Rupiah payments go to the built-in mock Duitku, never to Duitku itself.
-      DUITKU_ENV: "sandbox",
-      DUITKU_MERCHANT_CODE: "DMOCK01",
-      DUITKU_API_KEY: "locanix-duitku-mock-key",
-      DUITKU_MOCK: "1",
-      DUITKU_BASE_URL: `${baseURL}/api/duitku-mock`,
+      // Rupiah payments go to the built-in mock QRIS Interactive, never to the real one
+      // (which has no test system). Status checks may come every few seconds here,
+      // instead of every minute.
+      QRIS_MID: "MOCKMID01",
+      QRIS_API_KEY: "locanix-qris-mock-key",
+      QRIS_MOCK: "1",
+      QRIS_BASE_URL: `${baseURL}/api/qris-mock`,
+      QRIS_TEST_AUTO_CHECK_SEC: "3",
+      QRIS_TEST_MANUAL_CHECK_SEC: "2",
+      QRIS_TEST_SWEEP_MS: "1000",
+      // PostgreSQL only from E2E_DATABASE_URL (never the database in .env); without it
+      // the app keeps its file stores and the Enterprise tests are skipped.
+      DATABASE_URL: process.env.E2E_DATABASE_URL ?? "",
+      ADMIN_EMAILS: "@admin.example.test",
+      // Enterprise datasets: the built-in mock analysis, tiny EUIS limits so small
+      // files split, small upload pieces, and fast retries.
+      ANALYSIS_MOCK: "1",
+      ENTERPRISE_ANALYSIS_API_BASE: `${baseURL}/api/analysis-mock`,
+      ENTERPRISE_SPLIT_MAX_RECORDS: "10",
+      ENTERPRISE_SPLIT_MAX_BYTES: "6000",
+      ENTERPRISE_UPLOAD_CHUNK_BYTES: "4096",
+      ENTERPRISE_RETRY_DELAY_SEC: "0",
+      ENTERPRISE_MAX_ATTEMPTS: "2",
+      ENTERPRISE_WORKER_IDLE_MS: "300",
     },
   },
 });

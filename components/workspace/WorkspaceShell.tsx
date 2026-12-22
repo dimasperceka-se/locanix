@@ -7,6 +7,8 @@ import { LogOut } from "lucide-react";
 import { LogoMark } from "@/components/Logo";
 import { usePlotStore } from "@/lib/plotStore";
 import { FREE_QUOTA_HA } from "@/lib/quota";
+import { useEnterpriseMe } from "@/lib/enterpriseClient";
+import { formatPlanEnd, type EnterprisePlanView } from "@/lib/enterpriseShared";
 
 const icon = (children: React.ReactNode) => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -39,6 +41,18 @@ const NAV = [
     ),
   },
   {
+    href: "/dashboard/enterprise",
+    label: "Enterprise",
+    enterprise: true,
+    match: (p: string) => p.startsWith("/dashboard/enterprise"),
+    icon: icon(
+      <>
+        <path d="m12 3 9 5-9 5-9-5z" />
+        <path d="m3 13 9 5 9-5" />
+      </>,
+    ),
+  },
+  {
     href: "/checkout",
     label: "Billing",
     match: (p: string) => p.startsWith("/checkout"),
@@ -60,18 +74,42 @@ const NAV = [
       </>,
     ),
   },
+  {
+    href: "/dashboard/admin",
+    label: "Admin",
+    admin: true,
+    match: (p: string) => p.startsWith("/dashboard/admin"),
+    icon: icon(<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" />),
+  },
 ];
 
-type Plan = { title: string; usedHa: number; quotaHa: number; caption: string; cta: string };
+type Plan = { title: string; usedHa: number; quotaHa: number | null; caption: string; cta: string; href: string; side: string };
 
-/** Current allowance: an active subscription's monthly quota, otherwise the free hectares. */
-function usePlan(): Plan | null {
+/**
+ * Current allowance: an Enterprise plan, an active subscription's monthly quota, or the
+ * free hectares. Read again on every page change, so it follows analyses and payments.
+ */
+function usePlan(pathname: string): Plan | null {
   const [plan, setPlan] = useState<Plan | null>(null);
   useEffect(() => {
     let live = true;
     const get = (url: string) => fetch(url, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const month = new Date().toLocaleString("en", { month: "short" });
     Promise.all([get("/api/paypal/checkout"), get("/api/usage")]).then(([billing, usage]) => {
       if (!live) return;
+      const enterprise = billing?.enterprise as EnterprisePlanView | null | undefined;
+      if (enterprise) {
+        setPlan({
+          title: "Enterprise plan",
+          usedHa: enterprise.usedHa,
+          quotaHa: enterprise.quotaHa,
+          caption: enterprise.quotaHa === null ? `${fmt(enterprise.usedHa)} ha used · no limit` : `${fmt(enterprise.usedHa)} of ${fmt(enterprise.quotaHa)} ha used`,
+          cta: "Open Enterprise →",
+          href: "/dashboard/enterprise",
+          side: enterprise.expiresAt ? `to ${formatPlanEnd(enterprise.expiresAt)}` : "",
+        });
+        return;
+      }
       type Sub = { plan: "regular" | "pro"; active: boolean; remainingHa: number };
       const sub = (billing?.subscriptions as Sub[] | undefined)?.find((s) => s.active);
       if (sub) {
@@ -83,6 +121,8 @@ function usePlan(): Plan | null {
           quotaHa,
           caption: `${fmt(usedHa)} of ${quotaHa} ha used this month`,
           cta: sub.plan === "pro" ? "Manage billing →" : "Upgrade plan →",
+          href: "/checkout",
+          side: month,
         });
       } else {
         const usedHa = Math.min(FREE_QUOTA_HA, usage?.freeUsedHa ?? 0);
@@ -92,24 +132,31 @@ function usePlan(): Plan | null {
           quotaHa: FREE_QUOTA_HA,
           caption: `${fmt(usedHa)} of ${FREE_QUOTA_HA} free ha used`,
           cta: "Choose a plan →",
+          href: "/checkout",
+          side: month,
         });
       }
     });
     return () => {
       live = false;
     };
-  }, []);
+  }, [pathname]);
   return plan;
 }
 
-const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+const fmt = (n: number) => (Number.isInteger(n) ? n.toLocaleString("en-US") : n.toLocaleString("en-US", { maximumFractionDigits: 1, minimumFractionDigits: 1 }));
 
 export default function WorkspaceShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const plan = usePlan();
+  const plan = usePlan(pathname);
+  const me = useEnterpriseMe();
   const { userName, userEmail, clear, refreshUser, loadWorkspace, flushWorkspace } = usePlotStore();
-  const month = new Date().toLocaleString("en", { month: "short" });
+  const nav = NAV.filter((item) => {
+    if ("admin" in item) return !!me?.admin;
+    if ("enterprise" in item) return !!me && (!!me.plan || me.admin || me.hasDatasets || me.offers > 0);
+    return true;
+  });
 
   useEffect(() => {
     refreshUser();
@@ -137,7 +184,7 @@ export default function WorkspaceShell({ children }: { children: React.ReactNode
         </Link>
 
         <nav aria-label="Workspace" className="-mx-1 flex gap-1 overflow-x-auto px-1 text-[15px] lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0">
-          {NAV.map((item) => {
+          {nav.map((item) => {
             const active = item.match(pathname);
             return (
               <Link
@@ -159,15 +206,17 @@ export default function WorkspaceShell({ children }: { children: React.ReactNode
           <div className="flex flex-col gap-2.5 rounded-xl border border-[#30363B] bg-[#20252A] p-4">
             {plan ? (
               <>
-                <div className="flex justify-between text-[13px]">
+                <div className="flex justify-between gap-2 text-[13px]">
                   <span className="font-semibold text-[#F7F7F4]">{plan.title}</span>
-                  <span>{month}</span>
+                  <span className="whitespace-nowrap">{plan.side}</span>
                 </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-[#343A3F]">
-                  <div className="h-full bg-accent" style={{ width: `${Math.min(100, (plan.usedHa / plan.quotaHa) * 100)}%` }} />
-                </div>
+                {plan.quotaHa !== null && (
+                  <div className="h-1.5 overflow-hidden rounded-full bg-[#343A3F]">
+                    <div className="h-full bg-accent" style={{ width: `${Math.min(100, plan.quotaHa ? (plan.usedHa / plan.quotaHa) * 100 : 0)}%` }} />
+                  </div>
+                )}
                 <span className="text-[13px]">{plan.caption}</span>
-                <Link href="/checkout" className="text-[13px] font-semibold text-accent no-underline hover:text-[#5BE59A]">
+                <Link href={plan.href} className="text-[13px] font-semibold text-accent no-underline hover:text-[#5BE59A]">
                   {plan.cta}
                 </Link>
               </>

@@ -87,6 +87,18 @@ export function featureCollectionFromText(
   } catch {
     return null;
   }
+  return featureCollectionFromGeoJson(json, baseName);
+}
+
+/**
+ * Build a FeatureCollection (with stable plot_id per feature) from parsed
+ * GeoJSON: the outer boundary of every polygon. null when there is none.
+ */
+export function featureCollectionFromGeoJson(
+  json: unknown,
+  baseName: string,
+): FeatureCollection | null {
+  if (!json || typeof json !== "object") return null;
   let features;
   try {
     features = new GeoJSON().readFeatures(json as object);
